@@ -29,7 +29,6 @@
 
   let socket = null
   let turn = 0
-  let stale = null // the canvas that was up when the turn changed, it's the last turn's
   let prefix = '42[2,7,'
   let strokeId = 100000 + Math.floor(Math.random() * 100000)
 
@@ -46,8 +45,6 @@
     const own = data.match(/^42\[\d+,7,\{"t":(\d+)/)
     if (next) {
       turn = Number(next[1])
-      stale = gameCanvas()
-      autoKey = ''
     } else if (own) {
       turn = Number(own[1])
     }
@@ -64,7 +61,7 @@
     return nativeSend.call(this, data)
   }
 
-  const state = { style: 'exact', detail: 'mid', colors: '32', fit: 'fit', timing: 'spread', bgturn: 'skip', move: 'off', lang: 'auto', folded: false, dark: false, ...load() }
+  const state = { style: 'sketch', detail: 'mid', colors: '32', hand: true, fit: 'fit', timing: 'spread', bgturn: 'skip', move: 'off', lang: 'auto', folded: false, dark: false, sharp: true, ...load() }
   let host, root, panel
   let source = null // the picture as loaded, or the gif frame on show
   let image = null // what gets drawn: source, with the background cut out when that's on
@@ -83,7 +80,6 @@
   let paused = false
   let at = 0 // step being drawn
   let warned = false
-  let autoKey = ''
   let planTimer
   const search = { q: '', page: 0, auto: '' }
   let promptTurn = null
@@ -112,7 +108,8 @@
       drop: 'Drop / Paste / Click', dropTip: 'Drop, paste or click', remove: 'Remove', frameTip: 'Frame (Alt+, Alt+.)',
       find: 'Search, type, or paste a link', textTip: 'Draw this text or emoji', camTip: 'Take a selfie', searchTip: 'Search',
       exact: 'Exact', pixel: 'Pixel', sketch: 'Sketch', doodle: 'Doodle', line: 'Line', scribble: 'Scribble', dots: 'Dots', mosaic: 'Mosaic',
-      hand: 'Hand-drawn replay', handTip: 'Use separate pen strokes instead of fills; slower and not guaranteed to look human in every replay',
+      sharp: 'Sharpen', sharpTip: 'Improve local edges before color matching; turn off if the picture looks noisy',
+      hand: 'Hand-drawn replay', handTip: 'Draw one area at a time using longer, faster pen strokes. Turn Slow off for speed. Does not recognize faces or body parts.',
       detail: 'Detail', slow: 'Slow', slowTip: 'Take most of the round', over: 'Over', overTip: 'Only paint where the picture is',
       auto: 'Auto', autoTip: 'Draw when your turn starts', prompt: 'Prompt', promptTip: 'Search the prompt you got and use the top picture',
       colors: 'Colors', game: 'Game', fit: 'Fit', fitFit: 'Fit', fill: 'Fill', stretch: 'Stretch',
@@ -211,6 +208,68 @@
     pic: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1"/><circle cx="9" cy="10" r="2"/><path d="m3 18 5-5 4 4 3-3 6 6"/></svg>'
   }
 
+  // A single retry for temporary transport/5xx errors, never for rejected or
+  // rate-limited requests. A retry uses the same URL and never sends credentials.
+  async function fetchGeneratedImage(url, signal) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let response
+      try {
+        response = await fetch(url, { signal, credentials: 'omit' })
+      } catch (err) {
+        if (attempt || signal.aborted || err.name === 'AbortError') throw err
+        await sleep(1500)
+        continue
+      }
+      if (!attempt && [500, 502, 504].includes(response.status) && !response.headers.get('Retry-After')) {
+        await sleep(1500)
+        continue
+      }
+      return response
+    }
+  }
+
+  // Cover a selected corner using the average of pixels immediately outside it.
+  // This is only an approximation; textured backgrounds and misaligned marks remain visible.
+  function coverCorner(ctx, width, height, corner, widthPercent, heightPercent) {
+    const w = Math.min(width - 1, Math.max(1, Math.round(width * widthPercent / 100)))
+    const h = Math.min(height - 1, Math.max(1, Math.round(height * heightPercent / 100)))
+    if (w < 1 || h < 1) return
+    const x = corner.endsWith('right') ? width - w : 0
+    const y = corner.startsWith('bottom') ? height - h : 0
+    const pixels = ctx.getImageData(0, 0, width, height).data
+    let r = 0, g = 0, b = 0, alpha = 0, count = 0
+    const sample = (sx, sy) => {
+      const i = (sy * width + sx) * 4
+      r += pixels[i]; g += pixels[i + 1]; b += pixels[i + 2]; alpha += pixels[i + 3]; count++
+    }
+    const row = y === 0 ? y + h : y - 1
+    const col = x === 0 ? x + w : x - 1
+    for (let i = x; i < x + w; i++) sample(i, row)
+    for (let i = y; i < y + h; i++) sample(col, i)
+    ctx.fillStyle = `rgba(${Math.round(r / count)}, ${Math.round(g / count)}, ${Math.round(b / count)}, ${alpha / count / 255})`
+    ctx.clearRect(x, y, w, h)
+    ctx.fillRect(x, y, w, h)
+  }
+
+  // Matches the drawing mask's alpha cutoff; sample images before warning users.
+  function hasTransparentPixels(rgba) {
+    for (let i = 3; i < rgba.length; i += 4) if (rgba[i] < 128) return true
+    return false
+  }
+
+  // Keep overlay imports in Exact style: the sketch outlines aren't clipped to
+  // the transparent mask and could overwrite an existing player's drawing.
+  function qualitySettings(level, overlay) {
+    const presets = {
+      easy: { style: 'doodle', detail: 'low' },
+      medium: { style: 'sketch', detail: 'mid' },
+      hard: { style: 'sketch', detail: 'high' },
+      insane: { style: 'sketch', detail: 'max' }
+    }
+    if (!Object.prototype.hasOwnProperty.call(presets, level)) return null
+    return { ...presets[level], ...(overlay ? { style: 'exact' } : {}), hand: true, slow: false, fastSketch: false }
+  }
+
   function mount() {
     host = document.createElement('div')
     root = host.attachShadow({ mode: 'open' })
@@ -243,16 +302,32 @@
             <button class="icon" data-tt="searchTip">${ICON.search}</button>
           </form>
           <div class="results"></div>
+          <label class="addition-button" title="Import a transparent PNG or WebP to add to the existing drawing">Import addition<input class="addition-file" type="file" accept="image/png,image/webp" hidden></label>
+          <div class="addition-note">For co-op: transparent areas stay unpainted. Review before Draw.</div>
           <form class="ai-form">
             <input class="ai-prompt" maxlength="500" placeholder="Describe an image for AI" aria-label="AI image prompt">
             <button type="submit" class="ai-generate">Generate</button>
           </form>
           <label class="meme-check"><input type="checkbox" class="meme-style"> Meme-style AI prompt</label>
+          <label class="meme-check"><input type="checkbox" class="casual-style" checked> Casual illustrated AI style</label>
+          <label class="meme-check"><input type="checkbox" class="ai-cover" checked> Cover corner with nearby color</label>
+          <div class="crop-controls"><select class="cover-corner" aria-label="Corner to cover"><option value="bottom-right">Bottom right</option><option value="bottom-left">Bottom left</option><option value="top-right">Top right</option><option value="top-left">Top left</option></select><input class="cover-width" type="number" min="1" max="50" value="20" aria-label="Cover width percentage"><span>% ×</span><input class="cover-height" type="number" min="1" max="50" value="8" aria-label="Cover height percentage"><span>%</span></div>
+          <label class="meme-check"><input type="checkbox" class="ai-crop"> Crop generated image edge</label>
+          <div class="crop-controls"><select class="crop-edge" aria-label="Edge to crop"><option value="bottom">Bottom</option><option value="top">Top</option><option value="left">Left</option><option value="right">Right</option></select><input class="crop-percent" type="number" min="1" max="40" value="10" aria-label="Crop percentage"><span>%</span></div>
           <form class="meme-form">
             <input class="meme-caption" maxlength="80" placeholder="Meme caption (optional)" aria-label="Meme caption">
             <button type="submit">Add caption</button>
           </form>
           <div class="ai-note">Pollinations receives your prompt and applies its own content rules. <a href="https://www.bing.com/images/create" target="_blank" rel="noopener noreferrer">Alternative</a></div>
+          <label class="quality-label">Drawing quality
+            <select class="quality-select" aria-label="Drawing quality">
+              <option value="">Custom</option>
+              <option value="easy">Easy — simple &amp; faster</option>
+              <option value="medium">Medium — balanced</option>
+              <option value="hard">Hard — more detail</option>
+              <option value="insane">Insane — most detail, slow</option>
+            </select>
+          </label>
           ${option('style', '', [['exact', 'exact'], ['pixel', 'pixel'], ['sketch', 'sketch'], ['doodle', 'doodle'], ['outline', 'line'], ['scribble', 'scribble'], ['dots', 'dots'], ['mosaic', 'mosaic']])}
           <div class="row">
             <div class="seg bars" data-key="detail" data-tt="detail">
@@ -261,13 +336,14 @@
             <div class="seg flags">
               <button data-flag="slow" data-t="slow" data-tt="slowTip"></button>
               <button data-flag="over" data-t="over" data-tt="overTip"></button>
-              <button data-flag="auto" data-t="auto" data-tt="autoTip"></button>
               <button data-flag="ask" data-t="prompt" data-tt="promptTip"></button>
             </div>
           </div>
           <div class="seg flags replay-option">
             <button data-flag="hand" data-t="hand" data-tt="handTip"></button>
           </div>
+          <button type="button" class="casual-preset" title="Medium detail, sketch style and hand-drawn replay">Casual drawing preset</button>
+          <button type="button" class="fast-preset" title="Black-and-white outlines; aims for about ten seconds, not guaranteed">~10s sketch</button>
           <div class="more">
             ${option('colors', 'colors', [['game', 'game'], ['16', '16'], ['32', '32'], ['64', '64']])}
             ${option('fit', 'fit', [['fit', 'fitFit'], ['fill', 'fill'], ['stretch', 'stretch']])}
@@ -277,6 +353,7 @@
             <input class="bgfile" type="file" accept="image/*" hidden>
             <span></span>
             <div class="seg flags">
+              <button data-flag="sharp" data-t="sharp" data-tt="sharpTip"></button>
               <button data-flag="dither" data-t="dither" data-tt="ditherTip"></button>
               <button data-flag="cut" data-t="cut" data-tt="cutTip"></button>
             </div>
@@ -311,9 +388,17 @@
       if (drawing) return say('Stop drawing before generating an image.')
       const original = $('.ai-prompt').value.trim()
       if (!original) return $('.ai-prompt').focus()
-      const prompt = $('.meme-style').checked
-        ? original + '. Create a funny, instantly recognizable internet meme image, expressive characters, clear visual joke, bold simple composition. No text or captions in the image.'
-        : original
+      let prompt = original
+      if ($('.meme-style').checked) prompt += '. Funny internet meme composition, expressive characters, clear visual joke. No text or captions.'
+      if ($('.casual-style').checked) prompt += '. Casual hand-drawn illustration with simple shapes, imperfect pencil lines, limited colors and moderate detail. Looks like a personal sketch, not a photorealistic render.'
+      const doCrop = $('.ai-crop').checked
+      const doCover = $('.ai-cover').checked
+      const corner = $('.cover-corner').value
+      const coverWidth = Number($('.cover-width').value), coverHeight = Number($('.cover-height').value)
+      if (doCover && (![coverWidth, coverHeight].every(v => Number.isFinite(v) && v >= 1 && v <= 50))) return say('Cover dimensions must be between 1 and 50 percent.')
+      const edge = $('.crop-edge').value
+      const n = Number($('.crop-percent').value)
+      if (doCrop && (!Number.isFinite(n) || n < 1 || n > 40)) return say('Crop must be between 1 and 40 percent.')
       const button = $('.ai-generate')
       button.disabled = true
       say('Generating with Pollinations… This can take a while.')
@@ -322,15 +407,37 @@
       try {
         const url = 'https://image.pollinations.ai/prompt/' + encodeURIComponent(prompt) +
           '?width=768&height=512&seed=' + Math.floor(Math.random() * 1000000000)
-        const response = await fetch(url, { signal: controller.signal, credentials: 'omit' })
-        if (!response.ok) throw new Error('HTTP ' + response.status)
+        const response = await fetchGeneratedImage(url, controller.signal)
+        if (!response.ok) { const err = new Error('HTTP ' + response.status); err.status = response.status; throw err }
         const blob = await response.blob()
         if (!blob.type.startsWith('image/')) throw new Error('Not an image')
         if (drawing) return say('Image ready, but drawing started; stop and generate again.')
-        if (await useBlob(blob)) say('AI image ready. Press Draw when your turn starts.')
+        if (doCrop || doCover) {
+          const bitmap = await createImageBitmap(blob)
+          try {
+            const fraction = doCrop ? n / 100 : 0
+            const horizontal = edge === 'left' || edge === 'right'
+            const sx = edge === 'left' ? Math.round(bitmap.width * fraction) : 0
+            const sy = edge === 'top' ? Math.round(bitmap.height * fraction) : 0
+            const w = bitmap.width - (horizontal ? Math.round(bitmap.width * fraction) : 0)
+            const h = bitmap.height - (!horizontal ? Math.round(bitmap.height * fraction) : 0)
+            if (w < 1 || h < 1) throw new Error('Image is too small to crop')
+            const canvas = new OffscreenCanvas(w, h)
+            const ctx = canvas.getContext('2d', { willReadFrequently: true })
+            ctx.drawImage(bitmap, sx, sy, w, h, 0, 0, w, h)
+            if (doCover) coverCorner(ctx, w, h, corner, coverWidth, coverHeight)
+            const cropped = await createImageBitmap(canvas)
+            if (drawing) { cropped.close(); return say('Stop drawing before loading the generated image.') }
+            await usePicture(cropped, null)
+            say('AI image edited and ready. Press Draw when your turn starts.')
+          } finally { bitmap.close() }
+        } else if (await useBlob(blob)) say('AI image ready. Press Draw when your turn starts.')
       } catch (err) {
-        say('AI generation failed or is unavailable. Try Alternative, then save and import the image.')
-        console.warn('AI image generation failed:', err)
+        if (err.status === 401 || err.status === 402 || err.status === 403) say('Provider denied the request or requires credits. Use Alternative, save, and import.')
+        else if (err.status === 429) say('Provider rate limit reached. Wait before retrying, or use Alternative.')
+        else if (err.name === 'AbortError') say('Generation timed out. Try again later or use Alternative.')
+        else say('Generation failed or was blocked. Try Alternative, save, and import.')
+        console.warn('AI image generation failed:', err.name, err.status || '')
       } finally {
         clearTimeout(timer)
         button.disabled = false
@@ -370,6 +477,44 @@
     }
     for (const field of [$('.ai-prompt'), $('.meme-caption')]) {
       for (const type of ['keydown', 'keyup', 'keypress']) field.addEventListener(type, e => e.stopPropagation())
+    }
+
+    // An addition uses only the image's opaque pixels. It does not read or
+    // interpret the other player's drawing; position the preview yourself.
+    $('.addition-file').onchange = async e => {
+      const file = e.target.files[0]
+      e.target.value = ''
+      if (!file) return
+      if (drawing) return say('Stop drawing before importing an addition.')
+      if (!['image/png', 'image/webp'].includes(file.type)) return say('Choose a PNG or WebP image with transparency.')
+      let bitmap
+      try {
+        bitmap = await createImageBitmap(file)
+        const w = Math.max(1, Math.min(128, bitmap.width))
+        const h = Math.max(1, Math.min(128, bitmap.height))
+        const canvas = new OffscreenCanvas(w, h)
+        const ctx = canvas.getContext('2d', { willReadFrequently: true })
+        ctx.drawImage(bitmap, 0, 0, w, h)
+        const transparent = hasTransparentPixels(ctx.getImageData(0, 0, w, h).data)
+        if (!transparent && !confirm('This image appears opaque and may cover the existing drawing. Continue anyway?')) return
+        if (drawing) return say('Stop drawing before importing an addition.')
+        const previous = { style: state.style, over: state.over, cut: state.cut, fastSketch: state.fastSketch }
+        Object.assign(state, { style: 'exact', over: true, cut: false, fastSketch: false })
+        if (!await useBlob(file)) {
+          Object.assign(state, previous)
+          refresh()
+          replan()
+          return
+        }
+        save()
+        refresh()
+        say('Addition ready. Move/resize the preview, then press Draw.')
+      } catch (err) {
+        console.warn('Could not import addition:', err.name)
+        say('Could not import this image. Try a transparent PNG.')
+      } finally {
+        if (bitmap) bitmap.close()
+      }
     }
 
     const input = $('.drop input')
@@ -493,6 +638,7 @@
         const b = e.target.closest('button')
         if (!b || drawing) return
         const key = b.dataset.flag || seg.dataset.key
+        if (['style', 'detail', 'hand', 'slow'].includes(key)) { state.fastSketch = false; $('.quality-select').value = '' }
         if (b.dataset.flag) state[key] = !state[key]
         else state[key] = b.dataset.value
         if (key === 'bgturn' && b.dataset.value === 'pick') $('.bgfile').click()
@@ -506,6 +652,41 @@
         else replan()
       }
     })
+
+    $('.quality-select').onchange = e => {
+      if (drawing) {
+        e.target.value = ''
+        return say('Stop drawing before changing quality.')
+      }
+      const settings = qualitySettings(e.target.value, !!state.over)
+      if (!settings) return
+      Object.assign(state, settings)
+      save()
+      refresh()
+      replan()
+      say(state.over ? 'Quality set. Exact style keeps your transparent addition mask.' : 'Quality set. Check the preview and estimated time.')
+    }
+
+    $('.casual-preset').onclick = () => {
+      if (drawing) return say('Stop drawing before changing the preset.')
+      $('.quality-select').value = ''
+      Object.assign(state, { style: state.over ? 'exact' : 'sketch', detail: 'mid', hand: true, slow: false, dither: false, fastSketch: false })
+      save()
+      refresh()
+      replan()
+      say('Casual drawing preset applied.')
+    }
+
+    $('.fast-preset').onclick = () => {
+      if (drawing) return say('Stop drawing before changing the preset.')
+      if (state.over) return say('Fast outline is unavailable for transparent additions. Turn Over off first.')
+      $('.quality-select').value = ''
+      Object.assign(state, { style: 'outline', detail: 'low', hand: true, slow: false, fastSketch: true })
+      save()
+      refresh()
+      replan()
+      say('Fast outline sketch selected; complex images may lose detail.')
+    }
 
     $('.frames').onclick = e => step(Number(e.target.dataset.step))
     $('.bgfile').onchange = async e => {
@@ -1082,8 +1263,8 @@
     return weights.map(w => Math.max(GAP, Math.min(5000, total * w / sum * (0.6 + Math.random() * 0.8))))
   }
 
-  // runs a few times a second: keeps gif frames in step with Animation turns, fills in the
-  // prompt, and draws once per turn and image when Auto is on
+  // Keep GIF frames, animation motion, and prompt lookup in step with turns.
+  // Drawing itself is always started by the user.
   function tick() {
     const canvas = gameCanvas()
     const s = canvas && screen(canvas)
@@ -1107,18 +1288,6 @@
 
     panel.classList.toggle('can-undo', !drawing && !!done && done.turn === turn && done.ids.length > 0 && !!canvas)
 
-    if (!state.auto || drawing || switching || fetching || !canvas || turn + ':' + pictureId === autoKey) return
-    // the last turn's canvas stays up for a moment after the turn changes
-    if (s ? s.turnNum !== turn : canvas === stale) return
-    if (s && s.animate && s.bgMode && s.turnNum === 0) {
-      autoKey = turn + ':' + pictureId
-      const bg = state.bgturn === 'pick' ? bgPic : state.bgturn === 'same' ? (gif ? gif.first : image) : null
-      return bg ? draw(bg) : say(t('bgSkipped'))
-    }
-    if (state.ask && s && promptOf(s) && found !== s.turnNum) return
-    if (!image) return
-    if (!s && doneLocked()) return say(t('tapCanvas'))
-    draw()
   }
 
   function paint(ctx, step, k = 1) {
@@ -1163,7 +1332,15 @@
   }
 
   function toggle() {
-    if (!drawing) return draw()
+    if (!drawing) {
+      const canvas = gameCanvas()
+      const s = canvas && screen(canvas)
+      if (s && s.animate && s.bgMode && s.turnNum === 0) {
+        const bg = state.bgturn === 'pick' ? bgPic : state.bgturn === 'same' ? (gif ? gif.first : image) : null
+        return bg ? draw(bg) : say(t('bgSkipped'))
+      }
+      return draw()
+    }
     if (undoing) return void (drawing = false)
     paused = !paused
     panel.classList.toggle('paused', paused)
@@ -1205,7 +1382,6 @@
     drawing = true
     paused = false
     total = steps.length
-    autoKey = tn + ':' + pictureId
     if (!done || done.turn !== tn) done = { turn: tn, ids: [] }
     say('')
     panel.classList.add('busy')
@@ -1418,6 +1594,25 @@
     return ctx.getImageData(0, 0, cols, rows).data
   }
 
+  // Gentle, bounded edge enhancement before palette reduction. Preserve alpha and
+  // border pixels; reading from a copy prevents scan-order-dependent artifacts.
+  function sharpenPixels(px, width, height) {
+    if (width < 3 || height < 3) return px
+    const original = new Uint8ClampedArray(px)
+    for (let y = 1; y < height - 1; y++) {
+      for (let x = 1; x < width - 1; x++) {
+        const i = (y * width + x) * 4
+        for (let c = 0; c < 3; c++) {
+          const value = original[i + c]
+          const neighbors = (original[i + c - 4] + original[i + c + 4] + original[i + c - width * 4] + original[i + c + width * 4]) / 4
+          const adjustment = Math.max(-24, Math.min(24, (value - neighbors) * 0.65))
+          px[i + c] = value + adjustment
+        }
+      }
+    }
+    return px
+  }
+
   // image -> list of steps to send, fills first and pen strokes on top
   function plan(img, width, height, pen = penOnly()) {
     const style = state.style
@@ -1430,6 +1625,7 @@
       const cols = Math.round(width / cell)
       const rows = Math.round(height / cell)
       const px = raster(img, cols, rows)
+      if (state.sharp) sharpenPixels(px, cols, rows)
       let palette = style === 'exact' && state.colors !== 'game' ? medianCut(px, Number(state.colors)) : GAME_COLORS.map(rgb)
       let grid
       if (style === 'dots' || style === 'mosaic') {
@@ -1454,7 +1650,7 @@
         grid = dither(px, palette, cols, rows)
       } else {
         grid = mapColors(px, palette)
-        if (style === 'exact') grid = despeckle(grid, cols, rows)
+        if (style === 'exact' && !state.sharp) grid = despeckle(grid, cols, rows)
       }
 
       // doodles are colored in a bit off the lines
@@ -1466,7 +1662,7 @@
         const bare = raster(img, cols, rows, true)
         for (let k = 0; k < grid.length; k++) if (bare[k * 4 + 3] < 128) grid[k] = palette.length
       }
-      const filled = fills(grid, cols, rows, palette, X, Y)
+      const filled = state.hand ? areaFills(grid, cols, rows, palette, X, Y) : fills(grid, cols, rows, palette, X, Y)
       if (style === 'scribble') steps.push(...filled.flatMap(s => scribble(s, Math.max(6, Math.min(14, Math.round(cell * 0.75))))))
       else steps.push(...((pen || state.hand) ? filled.flatMap(s => hatch(s, Math.max(4, Math.min(12, cell)))) : filled))
       const black = (x, y) => {
@@ -1481,15 +1677,40 @@
 
     const colors = new Set(steps.map(s => s.hex)).size
     if (penned) steps.push(...strokes(img, width, height, dark))
-    if (state.hand) steps = steps.flatMap(handStrokes)
+    // A low-detail outline has at most 60 pen strokes. At the normal 150 ms
+    // packet spacing this targets nine seconds of sending, without dropping
+    // individual pieces mid-stroke. Replay playback is controlled by the game.
+    if (state.fastSketch && state.hand && style === 'outline') steps = steps.slice(0, 60)
+    else if (state.hand) steps = steps.flatMap(handStrokes)
     return { width, height, pen, steps, colors, lines: steps.filter(s => s.pts && !s.fill).length }
+  }
+
+  // Finish each region before moving on, keeping each region's color layering intact.
+  // Start at top center (often the face in a portrait), then work downwards. This is
+  // only spatial ordering, not face/body recognition; outlines still come last.
+  function areaFills(grid, cols, rows, palette, X, Y) {
+    const result = []
+    for (let row = 0; row < 3; row++) {
+      const y0 = Math.floor(row * rows / 3), y1 = Math.floor((row + 1) * rows / 3)
+      for (const col of [1, 0, 2]) {
+        const x0 = Math.floor(col * cols / 3), x1 = Math.floor((col + 1) * cols / 3)
+        const w = x1 - x0, h = y1 - y0
+        if (!w || !h) continue
+        const part = new Int16Array(w * h)
+        for (let y = 0; y < h; y++) {
+          part.set(grid.subarray((y0 + y) * cols + x0, (y0 + y) * cols + x1), y * w)
+        }
+        result.push(...fills(part, w, h, palette, x => X(x0 + x), y => Y(y0 + y)))
+      }
+    }
+    return result
   }
 
   // Separate long pen paths into shorter overlapping pen strokes so replay builds up
   // progressively instead of drawing an entire color region as a single operation.
   function handStrokes(step) {
     if (!step.pts || step.pts.length < 4) return [step]
-    const limit = 320
+    const limit = 1280 // Longer strokes need fewer packets, while keeping area-by-area drawing.
     const result = []
     let path = step.pts.slice(0, 2)
     let used = 0
@@ -2269,8 +2490,16 @@
     .frames button { all: unset; width: 14px; text-align: center; font-weight: 800; cursor: pointer; }
     .frames button:hover { background: var(--mark); color: var(--on); }
 
+    .quality-label { display: grid; gap: 3px; margin: 6px 0; font-weight: 600; }
+    .quality-select { width: 100%; padding: 4px; font: inherit; color: var(--ink); background: var(--well); border: 1px solid var(--soft); }
+    .addition-button { display: inline-block; margin-top: 6px; padding: 4px 6px; border: 1px solid var(--soft); cursor: pointer; font-weight: 600; }
+    .addition-note { color: var(--soft); font-size: 10px; line-height: 1.3; margin-top: 3px; }
     .replay-option { margin-top: 5px; }
+    .casual-preset, .fast-preset { margin-top: 4px; padding: 4px 6px; background: var(--paper); color: var(--ink); border: 1px solid var(--soft); cursor: pointer; }
     .ai-form, .meme-form { display: flex; gap: 4px; margin-top: 6px; }
+    .crop-controls { display: flex; gap: 4px; align-items: center; font-size: 11px; }
+    .crop-controls input { width: 48px; }
+    .crop-controls select, .crop-controls input { font: inherit; color: var(--ink); background: var(--well); border: 1px solid var(--soft); }
     .meme-check { display: flex; align-items: center; font-size: 11px; color: var(--soft); }
     .meme-caption { min-width: 0; flex: 1; padding: 5px; font: inherit; color: var(--ink); background: var(--well); border: 1px solid var(--soft); }
     .meme-form button { padding: 4px; font: inherit; cursor: pointer; background: var(--ink); color: var(--paper); border: 0; }
